@@ -4,7 +4,7 @@ use std::sync::{
     Arc,
 };
 
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::RwLock;
 
 use crate::error::ConfigError;
@@ -186,6 +186,8 @@ struct RegisteredOwner {
     entries: HashMap<String, crate::schema::SchemaEntry>,
     /// The keys in the order the schema declared them.
     order: Vec<String>,
+    /// Live values — key: setting name.
+    values: HashMap<String, ConfigValue>,
 }
 
 impl RegisteredOwner {
@@ -200,11 +202,8 @@ impl RegisteredOwner {
 
 struct Inner {
     /// Schema registry — keyed by `compound_key(namespace, owner)`.
-    /// Written once at registration; effectively read-only afterwards.
+    /// Schema and live values share one entry so both change atomically.
     owners: DashMap<String, RegisteredOwner>,
-
-    /// Live values — outer key: compound, inner key: setting name.
-    values: DashMap<String, DashMap<String, ConfigValue>>,
 
     /// Listener registry keyed by [`ListenerScope`].
     listeners: DashMap<ListenerScope, RwLock<Vec<Listener>>>,
@@ -275,7 +274,6 @@ impl ConfigManager {
         Self {
             inner: Arc::new(Inner {
                 owners: DashMap::new(),
-                values: DashMap::new(),
                 listeners: DashMap::new(),
                 next_id: AtomicU64::new(1),
             }),
@@ -313,39 +311,115 @@ impl ConfigManager {
 
         let compound = compound_key(namespace, &owner_vec);
 
-        if self.inner.owners.contains_key(&compound) {
-            return Err(ConfigError::OwnerAlreadyRegistered {
-                namespace: namespace.to_owned(),
-                owner: owner_vec,
-            });
-        }
-
         // Pre-seed all values from schema defaults.
-        let seed: DashMap<String, ConfigValue> = schema
+        let values = schema
             .entries
             .iter()
             .map(|(k, v)| (k.clone(), v.default.clone()))
             .collect();
-        self.inner.values.insert(compound.clone(), seed);
-
-        self.inner.owners.insert(
-            compound.clone(),
-            RegisteredOwner {
-                namespace: namespace.to_owned(),
-                owner: owner_vec.clone(),
-                display_name: schema.display_name,
-                description: schema.description,
-                entries: schema.entries,
-                order: schema.order,
-            },
-        );
-
-        Ok(OwnerHandle {
+        let registered = RegisteredOwner {
             namespace: namespace.to_owned(),
-            owner: owner_vec,
-            compound,
-            inner: Arc::clone(&self.inner),
-        })
+            owner: owner_vec.clone(),
+            display_name: schema.display_name,
+            description: schema.description,
+            entries: schema.entries,
+            order: schema.order,
+            values,
+        };
+
+        match self.inner.owners.entry(compound.clone()) {
+            Entry::Occupied(_) => Err(ConfigError::OwnerAlreadyRegistered {
+                namespace: namespace.to_owned(),
+                owner: owner_vec,
+            }),
+            Entry::Vacant(slot) => {
+                slot.insert(registered);
+                Ok(OwnerHandle {
+                    namespace: namespace.to_owned(),
+                    owner: owner_vec,
+                    compound,
+                    inner: Arc::clone(&self.inner),
+                })
+            }
+        }
+    }
+
+    /// Replace a registered owner's schema in one step, keeping a value the
+    /// person changed when the new type and validators accept it and resetting
+    /// the rest (including untouched and read-only values) to their new
+    /// defaults. Keys new to `schema` start at their defaults; removed keys
+    /// are dropped without a change event. Handles and listeners stay alive,
+    /// and a change event fires for every value that changed.
+    pub fn replace_schema(
+        &self,
+        namespace: &str,
+        owner: &str,
+        schema: NamespaceSchema,
+    ) -> Result<(), ConfigError> {
+        validate_id(namespace, "namespace")?;
+        let owner_vec = parse_owner_path(owner);
+        for seg in &owner_vec {
+            validate_id(seg, "owner segment")?;
+        }
+        let compound = compound_key(namespace, &owner_vec);
+
+        let events =
+            {
+                let mut owner_data = self.inner.owners.get_mut(&compound).ok_or_else(|| {
+                    ConfigError::OwnerNotFound {
+                        namespace: namespace.to_owned(),
+                        owner: owner_vec.clone(),
+                    }
+                })?;
+
+                let mut values = HashMap::with_capacity(schema.entries.len());
+                let mut events = Vec::new();
+                for key in &schema.order {
+                    let Some(entry) = schema.entries.get(key) else {
+                        continue;
+                    };
+                    let old_value = owner_data.values.get(key).cloned();
+                    let new_value = match (owner_data.entries.get(key), old_value.as_ref()) {
+                        (Some(old), Some(value))
+                            if !old.read_only
+                                && !entry.read_only
+                                && value != &old.default
+                                && std::mem::discriminant(value)
+                                    == std::mem::discriminant(&entry.default)
+                                && entry.validate(value).is_ok() =>
+                        {
+                            value.clone()
+                        }
+                        _ => entry.default.clone(),
+                    };
+                    if old_value.as_ref() != Some(&new_value) {
+                        events.push(ChangeEvent {
+                            namespace: namespace.to_owned(),
+                            owner: owner_vec.clone(),
+                            key: key.clone(),
+                            old_value,
+                            new_value: new_value.clone(),
+                        });
+                    }
+                    values.insert(key.clone(), new_value);
+                }
+
+                *owner_data = RegisteredOwner {
+                    namespace: namespace.to_owned(),
+                    owner: owner_vec,
+                    display_name: schema.display_name,
+                    description: schema.description,
+                    entries: schema.entries,
+                    order: schema.order,
+                    values,
+                };
+                events
+            };
+
+        for event in &events {
+            self.inner.fire_change(event);
+        }
+        Ok(())
     }
 
     /// Withdraw a registered owner: its schema and values are dropped and it
@@ -358,9 +432,7 @@ impl ConfigManager {
     /// No change event fires (no value changed; the owner left).
     pub fn unregister(&self, namespace: &str, owner: &str) -> bool {
         let compound = compound_key(namespace, &parse_owner_path(owner));
-        let removed = self.inner.owners.remove(&compound).is_some();
-        self.inner.values.remove(&compound);
-        removed
+        self.inner.owners.remove(&compound).is_some()
     }
 
     /// Retrieve a handle to an already-registered owner.
@@ -406,16 +478,16 @@ impl ConfigManager {
                 key: key.to_owned(),
             });
         }
-        drop(owner_data); // release shard before values lookup
 
-        Ok(self
-            .inner
+        owner_data
             .values
-            .get(&compound)
-            .unwrap()
             .get(key)
-            .unwrap()
-            .clone())
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownKey {
+                namespace: namespace.to_owned(),
+                owner: owner_vec,
+                key: key.to_owned(),
+            })
     }
 
     // ── Discovery ─────────────────────────────────────────────────────────────
@@ -428,12 +500,7 @@ impl ConfigManager {
         let mut results = Vec::new();
 
         for owner_ref in self.inner.owners.iter() {
-            let compound = owner_ref.key();
             let owner_data = owner_ref.value();
-
-            let Some(values) = self.inner.values.get(compound) else {
-                continue;
-            };
 
             for (key, entry) in &owner_data.entries {
                 let hit = key.to_lowercase().contains(&q)
@@ -441,9 +508,10 @@ impl ConfigManager {
                     || entry.tags.iter().any(|t| t.to_lowercase().contains(&q));
 
                 if hit {
-                    let current_value = values
+                    let current_value = owner_data
+                        .values
                         .get(key)
-                        .map(|v| v.clone())
+                        .cloned()
                         .unwrap_or_else(|| entry.default.clone());
 
                     results.push(SearchResult {
@@ -506,7 +574,6 @@ impl ConfigManager {
         let compound = compound_key(namespace, &owner_vec);
 
         let owner_data = self.inner.owners.get(&compound)?;
-        let values = self.inner.values.get(&compound)?;
 
         Some(
             owner_data
@@ -519,9 +586,10 @@ impl ConfigManager {
                     label: entry.label.clone(),
                     page: entry.page.clone(),
                     description: entry.description.clone(),
-                    current_value: values
+                    current_value: owner_data
+                        .values
                         .get(key)
-                        .map(|v| v.clone())
+                        .cloned()
                         .unwrap_or_else(|| entry.default.clone()),
                     default_value: entry.default.clone(),
                     tags: entry.tags.clone(),
@@ -537,11 +605,7 @@ impl ConfigManager {
     pub fn list_all_settings(&self) -> Vec<SettingInfo> {
         let mut out = Vec::new();
         for owner_ref in self.inner.owners.iter() {
-            let compound = owner_ref.key();
             let owner_data = owner_ref.value();
-            let Some(values) = self.inner.values.get(compound) else {
-                continue;
-            };
             for (key, entry) in &owner_data.entries {
                 out.push(SettingInfo {
                     key: key.clone(),
@@ -550,9 +614,10 @@ impl ConfigManager {
                     label: entry.label.clone(),
                     page: entry.page.clone(),
                     description: entry.description.clone(),
-                    current_value: values
+                    current_value: owner_data
+                        .values
                         .get(key)
-                        .map(|v| v.clone())
+                        .cloned()
                         .unwrap_or_else(|| entry.default.clone()),
                     default_value: entry.default.clone(),
                     tags: entry.tags.clone(),
@@ -595,10 +660,6 @@ impl ConfigManager {
             if owner_data.namespace != namespace {
                 continue;
             }
-            let compound = owner_ref.key();
-            let Some(values) = self.inner.values.get(compound) else {
-                continue;
-            };
             for (key, entry) in &owner_data.entries {
                 if entry.page.as_deref() == Some(page) {
                     out.push(SettingInfo {
@@ -608,9 +669,10 @@ impl ConfigManager {
                         label: entry.label.clone(),
                         page: entry.page.clone(),
                         description: entry.description.clone(),
-                        current_value: values
+                        current_value: owner_data
+                            .values
                             .get(key)
-                            .map(|v| v.clone())
+                            .cloned()
                             .unwrap_or_else(|| entry.default.clone()),
                         default_value: entry.default.clone(),
                         tags: entry.tags.clone(),
@@ -729,16 +791,12 @@ impl OwnerHandle {
         if !owner_data.entries.contains_key(key) {
             return Err(self.unknown_key(key));
         }
-        drop(owner_data);
 
-        Ok(self
-            .inner
+        owner_data
             .values
-            .get(&self.compound)
-            .unwrap()
             .get(key)
-            .unwrap()
-            .clone())
+            .cloned()
+            .ok_or_else(|| self.unknown_key(key))
     }
 
     /// Read a `bool` value.
@@ -804,43 +862,38 @@ impl OwnerHandle {
     pub fn set(&self, key: &str, value: impl Into<ConfigValue>) -> Result<(), ConfigError> {
         let value = value.into();
 
-        // --- validate (shard locked) -----------------------------------------
-        let (read_only, validation_result) = {
-            let owner_data = self
+        let old_value = {
+            let mut owner_data = self
                 .inner
                 .owners
-                .get(&self.compound)
+                .get_mut(&self.compound)
                 .ok_or_else(|| self.owner_not_found())?;
 
-            let entry = owner_data
-                .entries
-                .get(key)
-                .ok_or_else(|| self.unknown_key(key))?;
+            {
+                let entry = owner_data
+                    .entries
+                    .get(key)
+                    .ok_or_else(|| self.unknown_key(key))?;
 
-            (entry.read_only, entry.validate(&value))
-        }; // shard lock released
+                if entry.read_only {
+                    return Err(ConfigError::ReadOnly {
+                        namespace: self.namespace.clone(),
+                        owner: self.owner.clone(),
+                        key: key.to_owned(),
+                    });
+                }
 
-        if read_only {
-            return Err(ConfigError::ReadOnly {
-                namespace: self.namespace.clone(),
-                owner: self.owner.clone(),
-                key: key.to_owned(),
-            });
-        }
+                entry
+                    .validate(&value)
+                    .map_err(|reason| ConfigError::ValidationFailed {
+                        namespace: self.namespace.clone(),
+                        owner: self.owner.clone(),
+                        key: key.to_owned(),
+                        reason,
+                    })?;
+            }
 
-        validation_result.map_err(|reason| ConfigError::ValidationFailed {
-            namespace: self.namespace.clone(),
-            owner: self.owner.clone(),
-            key: key.to_owned(),
-            reason,
-        })?;
-
-        // --- write (shard locked) --------------------------------------------
-        let old_value = {
-            let values = self.inner.values.get(&self.compound).unwrap();
-            let old = values.get(key).map(|v| v.clone());
-            values.insert(key.to_owned(), value.clone());
-            old
+            owner_data.values.insert(key.to_owned(), value.clone())
         }; // shard lock released
 
         // --- notify (no locks held) ------------------------------------------
@@ -860,24 +913,20 @@ impl OwnerHandle {
     /// Works even on read-only settings — the schema default is always
     /// authoritative.
     pub fn reset_to_default(&self, key: &str) -> Result<(), ConfigError> {
-        let default = {
-            let owner_data = self
+        let (old_value, default) = {
+            let mut owner_data = self
                 .inner
                 .owners
-                .get(&self.compound)
+                .get_mut(&self.compound)
                 .ok_or_else(|| self.owner_not_found())?;
-            let entry = owner_data
+            let default = owner_data
                 .entries
                 .get(key)
-                .ok_or_else(|| self.unknown_key(key))?;
-            entry.default.clone()
-        }; // shard lock released
-
-        let old_value = {
-            let values = self.inner.values.get(&self.compound).unwrap();
-            let old = values.get(key).map(|v| v.clone());
-            values.insert(key.to_owned(), default.clone());
-            old
+                .ok_or_else(|| self.unknown_key(key))?
+                .default
+                .clone();
+            let old_value = owner_data.values.insert(key.to_owned(), default.clone());
+            (old_value, default)
         }; // shard lock released
 
         self.inner.fire_change(&ChangeEvent {
@@ -973,9 +1022,6 @@ impl OwnerHandle {
         let Some(owner_data) = self.inner.owners.get(&self.compound) else {
             return Vec::new();
         };
-        let Some(values) = self.inner.values.get(&self.compound) else {
-            return Vec::new();
-        };
 
         owner_data
             .entries
@@ -987,9 +1033,10 @@ impl OwnerHandle {
                 label: entry.label.clone(),
                 page: entry.page.clone(),
                 description: entry.description.clone(),
-                current_value: values
+                current_value: owner_data
+                    .values
                     .get(key)
-                    .map(|v| v.clone())
+                    .cloned()
                     .unwrap_or_else(|| entry.default.clone()),
                 default_value: entry.default.clone(),
                 tags: entry.tags.clone(),
