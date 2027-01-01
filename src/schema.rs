@@ -103,6 +103,7 @@ impl Validator {
     /// Supply an arbitrary validation closure.
     ///
     /// Return `Ok(())` to accept the value or `Err(reason)` to reject it.
+    /// The closure must not use the [`ConfigManager`](crate::ConfigManager).
     pub fn custom(f: impl Fn(&ConfigValue) -> Result<(), String> + Send + Sync + 'static) -> Self {
         Self::Custom(Arc::new(f))
     }
