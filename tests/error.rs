@@ -5,87 +5,67 @@ use pulsar_config::ConfigError;
 // ── Display ───────────────────────────────────────────────────────────────────
 
 #[test]
-fn owner_already_registered_display_contains_namespace() {
+fn owner_already_registered_display() {
     let err = ConfigError::OwnerAlreadyRegistered {
         namespace: "editor".to_owned(),
         owner: vec!["plugin".to_owned(), "audio".to_owned()],
     };
-    let s = err.to_string();
-    assert!(s.contains("editor"), "display was: {s}");
+    insta::assert_snapshot!(err.to_string(), @"owner 'editor/plugin/audio' is already registered");
 }
 
 #[test]
-fn owner_already_registered_display_contains_owner() {
-    let err = ConfigError::OwnerAlreadyRegistered {
-        namespace: "editor".to_owned(),
-        owner: vec!["plugin".to_owned(), "audio".to_owned()],
-    };
-    let s = err.to_string();
-    assert!(s.contains("plugin"), "display was: {s}");
-}
-
-#[test]
-fn owner_not_found_display_contains_namespace_and_owner() {
+fn owner_not_found_display() {
     let err = ConfigError::OwnerNotFound {
         namespace: "project".to_owned(),
         owner: vec!["missing".to_owned()],
     };
-    let s = err.to_string();
-    assert!(s.contains("project"), "display was: {s}");
-    assert!(s.contains("missing"), "display was: {s}");
+    insta::assert_snapshot!(err.to_string(), @"owner 'project/missing' not found");
 }
 
 #[test]
-fn unknown_key_display_contains_key_name() {
+fn unknown_key_display() {
     let err = ConfigError::UnknownKey {
         namespace: "ns".to_owned(),
         owner: vec!["o".to_owned()],
         key: "my_key".to_owned(),
     };
-    let s = err.to_string();
-    assert!(s.contains("my_key"), "display was: {s}");
+    insta::assert_snapshot!(err.to_string(), @"key 'my_key' is not defined for owner 'ns/o'");
 }
 
 #[test]
-fn validation_failed_display_contains_key_and_reason() {
+fn validation_failed_display() {
     let err = ConfigError::ValidationFailed {
         namespace: "ns".to_owned(),
         owner: vec!["o".to_owned()],
         key: "count".to_owned(),
         reason: "must be positive".to_owned(),
     };
-    let s = err.to_string();
-    assert!(s.contains("count"), "display was: {s}");
-    assert!(s.contains("must be positive"), "display was: {s}");
+    insta::assert_snapshot!(err.to_string(), @"validation failed for 'ns/o::count': must be positive");
 }
 
 #[test]
-fn read_only_display_contains_key() {
+fn read_only_display() {
     let err = ConfigError::ReadOnly {
         namespace: "ns".to_owned(),
         owner: vec!["o".to_owned()],
         key: "version".to_owned(),
     };
-    let s = err.to_string();
-    assert!(s.contains("version"), "display was: {s}");
+    insta::assert_snapshot!(err.to_string(), @"setting 'ns/o::version' is read-only");
 }
 
 #[test]
-fn type_mismatch_display_contains_expected_and_found() {
+fn type_mismatch_display() {
     let err = ConfigError::TypeMismatch {
         expected: "int",
         got: "bool",
     };
-    let s = err.to_string();
-    assert!(s.contains("int"), "display was: {s}");
-    assert!(s.contains("bool"), "display was: {s}");
+    insta::assert_snapshot!(err.to_string(), @"type mismatch: expected int, got bool");
 }
 
 #[test]
-fn invalid_identifier_display_contains_the_identifier() {
+fn invalid_identifier_display() {
     let err = ConfigError::InvalidIdentifier("bad\0id".to_owned());
-    let s = err.to_string();
-    assert!(s.contains("bad"), "display was: {s}");
+    insta::assert_snapshot!(err.to_string(), @"invalid identifier: bad\0id");
 }
 
 // ── Debug ─────────────────────────────────────────────────────────────────────
